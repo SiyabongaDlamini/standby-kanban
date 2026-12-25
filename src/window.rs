@@ -469,8 +469,16 @@ define_class!(
                 self.perform_action(act);
             }
 
-            // Only redraw when hover animation, capture caret, or midnight rollover actually changed!
-            let dirty = self.ivars().state.borrow_mut().tick();
+            // Only redraw when hover animation, capture caret, task timer, or midnight rollover changed!
+            let (dirty, sound_cue) = {
+                let mut st = self.ivars().state.borrow_mut();
+                let d = st.tick();
+                let cue = st.pending_sound.take();
+                (d, cue)
+            };
+            if let Some(cue) = sound_cue {
+                self.play_feedback(cue);
+            }
             if dirty {
                 self.apply_pending_window_ops();
                 self.setNeedsDisplay(true);
@@ -503,25 +511,30 @@ impl StandByView {
     }
 
     fn play_feedback(&self, cue: SoundCue) {
-        // Subtle native Apple Force Touch trackpad haptic
-        let performer = NSHapticFeedbackManager::defaultPerformer();
-        performer.performFeedbackPattern_performanceTime(
-            NSHapticFeedbackPattern::Generic,
-            NSHapticFeedbackPerformanceTime::Now,
-        );
+        if cue != SoundCue::TimerComplete {
+            // Subtle native Apple Force Touch trackpad haptic on direct user interactions
+            let performer = NSHapticFeedbackManager::defaultPerformer();
+            performer.performFeedbackPattern_performanceTime(
+                NSHapticFeedbackPattern::Generic,
+                NSHapticFeedbackPerformanceTime::Now,
+            );
+        }
 
         let sound_on = self.ivars().state.borrow().config.sound_enabled;
         if !sound_on {
             return;
         }
-        let sound_name = match cue {
-            SoundCue::Tap => "Pop",
-            SoundCue::Add | SoundCue::Move => "Tink",
-            SoundCue::Done => "Glass",
+        let (sound_name, volume) = match cue {
+            SoundCue::Tap => ("Pop", 0.32),
+            SoundCue::Add | SoundCue::Move => ("Tink", 0.32),
+            SoundCue::Done => ("Glass", 0.32),
+            SoundCue::TimerComplete => ("Glass", 0.78),
         };
         let ns_name = NSString::from_str(sound_name);
         if let Some(sound) = NSSound::soundNamed(&ns_name) {
-            sound.setVolume(0.32);
+            sound.setLoops(false);
+            sound.stop();
+            sound.setVolume(volume);
             sound.play();
         }
     }

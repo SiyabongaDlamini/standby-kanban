@@ -61,6 +61,8 @@ pub struct Task {
     pub id: i64,
     pub title: String,
     pub status: TaskStatus,
+    pub duration_secs: Option<i64>,
+    pub started_at: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -110,13 +112,15 @@ impl Database {
         self.conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS tasks (
-                id           INTEGER PRIMARY KEY AUTOINCREMENT,
-                title        TEXT NOT NULL,
-                status       TEXT NOT NULL CHECK (status IN ('todo', 'doing', 'done')) DEFAULT 'todo',
-                position     INTEGER NOT NULL DEFAULT 0,
-                created_at   INTEGER NOT NULL,
-                completed_at INTEGER,
-                archived_at  INTEGER
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                title         TEXT NOT NULL,
+                status        TEXT NOT NULL CHECK (status IN ('todo', 'doing', 'done')) DEFAULT 'todo',
+                position      INTEGER NOT NULL DEFAULT 0,
+                created_at    INTEGER NOT NULL,
+                completed_at  INTEGER,
+                archived_at   INTEGER,
+                duration_secs INTEGER,
+                started_at    INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS settings (
@@ -128,6 +132,8 @@ impl Database {
 
         self.ensure_column("tasks", "completed_at", "INTEGER")?;
         self.ensure_column("tasks", "archived_at", "INTEGER")?;
+        self.ensure_column("tasks", "duration_secs", "INTEGER")?;
+        self.ensure_column("tasks", "started_at", "INTEGER")?;
         Ok(())
     }
 
@@ -149,7 +155,7 @@ impl Database {
     pub fn enforce_single_doing(&self) -> Result<()> {
         self.conn.execute(
             "UPDATE tasks
-             SET status = 'todo', completed_at = NULL
+             SET status = 'todo', completed_at = NULL, started_at = NULL
              WHERE status = 'doing'
                AND archived_at IS NULL
                AND id NOT IN (
@@ -165,7 +171,7 @@ impl Database {
 
     pub fn load_active_tasks(&self) -> Result<Vec<Task>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, status
+            "SELECT id, title, status, duration_secs, started_at
              FROM tasks
              WHERE archived_at IS NULL
              ORDER BY id DESC",
@@ -176,6 +182,8 @@ impl Database {
                 id: row.get(0)?,
                 title: row.get(1)?,
                 status: TaskStatus::from_str(&status_str),
+                duration_secs: row.get(3)?,
+                started_at: row.get(4)?,
             })
         })?;
 
@@ -210,16 +218,23 @@ impl Database {
     }
 
     pub fn add_task(&self, title: &str) -> Result<Task> {
+        self.add_task_with_duration(title, None)
+    }
+
+    pub fn add_task_with_duration(&self, title: &str, duration_secs: Option<i64>) -> Result<Task> {
         let now = now_epoch();
+        let duration_secs = duration_secs.filter(|&d| d > 0);
         self.conn.execute(
-            "INSERT INTO tasks (title, status, created_at) VALUES (?1, 'todo', ?2)",
-            params![title, now],
+            "INSERT INTO tasks (title, status, created_at, duration_secs) VALUES (?1, 'todo', ?2, ?3)",
+            params![title, now, duration_secs],
         )?;
         let id = self.conn.last_insert_rowid();
         Ok(Task {
             id,
             title: title.to_string(),
             status: TaskStatus::Todo,
+            duration_secs,
+            started_at: None,
         })
     }
 
@@ -231,7 +246,7 @@ impl Database {
         if status == TaskStatus::Doing {
             tx.execute(
                 "UPDATE tasks
-                 SET status = 'todo', completed_at = NULL
+                 SET status = 'todo', completed_at = NULL, started_at = NULL
                  WHERE status = 'doing' AND archived_at IS NULL AND id != ?1",
                 params![id],
             )?;
@@ -242,10 +257,15 @@ impl Database {
         } else {
             None
         };
+        let started_at: Option<i64> = if status == TaskStatus::Doing {
+            Some(now)
+        } else {
+            None
+        };
 
         tx.execute(
-            "UPDATE tasks SET status = ?1, completed_at = ?2 WHERE id = ?3",
-            params![status.as_str(), completed_at, id],
+            "UPDATE tasks SET status = ?1, completed_at = ?2, started_at = ?3 WHERE id = ?4",
+            params![status.as_str(), completed_at, started_at, id],
         )?;
 
         tx.commit()?;
@@ -404,5 +424,29 @@ mod tests {
         let archived = db.load_archived_tasks(20).unwrap();
         assert_eq!(archived.len(), 1);
         assert_eq!(archived[0].id, old_done.id);
+    }
+
+    #[test]
+    fn task_duration_persists_across_status_moves() {
+        let mut db = Database::open_in_memory().unwrap();
+        let t = db.add_task_with_duration("Deep work", Some(1500)).unwrap();
+        assert_eq!(t.duration_secs, Some(1500));
+        assert_eq!(t.started_at, None);
+
+        db.move_task(t.id, TaskStatus::Doing).unwrap();
+        let loaded = db.load_active_tasks().unwrap();
+        assert_eq!(loaded[0].duration_secs, Some(1500));
+        assert!(loaded[0].started_at.is_some());
+
+        db.move_task(t.id, TaskStatus::Done).unwrap();
+        let loaded = db.load_active_tasks().unwrap();
+        assert_eq!(loaded[0].duration_secs, Some(1500));
+        assert_eq!(loaded[0].started_at, None);
+
+        // Moving back to Doing restores started_at while keeping duration_secs intact
+        db.move_task(t.id, TaskStatus::Doing).unwrap();
+        let loaded = db.load_active_tasks().unwrap();
+        assert_eq!(loaded[0].duration_secs, Some(1500));
+        assert!(loaded[0].started_at.is_some());
     }
 }

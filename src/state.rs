@@ -1,5 +1,282 @@
-use crate::db::{ArchivedTask, Database, Task, TaskStatus, today_date_key};
+use crate::db::{ArchivedTask, Database, Task, TaskStatus, now_epoch, today_date_key};
 use std::time::{Duration, Instant};
+
+const MAX_TASK_DURATION_SECS: i64 = 7 * 24 * 3600;
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveTaskTimer {
+    task_id: i64,
+    duration_secs: i64,
+    started_instant: Instant,
+    started_epoch: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DurationUnit {
+    Hours,
+    Minutes,
+    Seconds,
+}
+
+impl DurationUnit {
+    fn multiplier(self) -> f64 {
+        match self {
+            DurationUnit::Hours => 3600.0,
+            DurationUnit::Minutes => 60.0,
+            DurationUnit::Seconds => 1.0,
+        }
+    }
+
+    fn bit(self) -> u8 {
+        match self {
+            DurationUnit::Hours => 1,
+            DurationUnit::Minutes => 2,
+            DurationUnit::Seconds => 4,
+        }
+    }
+}
+
+fn parse_unit_word(raw: &str, allow_single_letter: bool) -> Option<DurationUnit> {
+    match raw.to_ascii_lowercase().as_str() {
+        "h" if allow_single_letter => Some(DurationUnit::Hours),
+        "hr" | "hrs" | "hour" | "hours" => Some(DurationUnit::Hours),
+        "m" if allow_single_letter => Some(DurationUnit::Minutes),
+        "min" | "mins" | "minute" | "minutes" => Some(DurationUnit::Minutes),
+        "s" if allow_single_letter => Some(DurationUnit::Seconds),
+        "sec" | "secs" | "second" | "seconds" => Some(DurationUnit::Seconds),
+        _ => None,
+    }
+}
+
+fn parse_positive_number(s: &str) -> Option<f64> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut has_digit = false;
+    let mut dot_count = 0usize;
+    for b in s.bytes() {
+        if b.is_ascii_digit() {
+            has_digit = true;
+        } else if b == b'.' {
+            dot_count += 1;
+            if dot_count > 1 {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    if !has_digit {
+        return None;
+    }
+    let val = s.parse::<f64>().ok()?;
+    if val.is_finite() && val > 0.0 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// Parses compact tokens like `25m`, `1.5h`, `45s`, `1h30m`, `2m30s`, `15min`.
+fn parse_compact_duration_token(tok: &str) -> Option<(f64, u8)> {
+    let bytes = tok.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut total_secs = 0.0f64;
+    let mut used_mask = 0u8;
+    let mut parts = 0usize;
+
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            i += 1;
+        }
+        let num = parse_positive_number(&tok[num_start..i])?;
+
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if unit_start == i {
+            return None;
+        }
+        let unit = parse_unit_word(&tok[unit_start..i], true)?;
+        if (used_mask & unit.bit()) != 0 {
+            return None;
+        }
+        used_mask |= unit.bit();
+        total_secs += num * unit.multiplier();
+        parts += 1;
+    }
+
+    if parts == 0 {
+        return None;
+    }
+    Some((total_secs, used_mask))
+}
+
+/// Parses a duration phrase like `25m`, `1h 30m`, `15 min`, `(20m)`, `[1h 15m]`, `@10m`.
+fn parse_duration_phrase(raw: &str) -> Option<i64> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if (s.starts_with('(') && s.ends_with(')')) || (s.starts_with('[') && s.ends_with(']')) {
+        s = s[1..s.len() - 1].trim();
+    }
+    if let Some(rest) = s.strip_prefix('@').or_else(|| s.strip_prefix('/')) {
+        s = rest.trim();
+    }
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    if tokens.is_empty() || tokens.len() > 6 {
+        return None;
+    }
+
+    let mut i = 0usize;
+    let mut total_secs = 0.0f64;
+    let mut used_mask = 0u8;
+
+    while i < tokens.len() {
+        if let Some((secs, mask)) = parse_compact_duration_token(tokens[i]) {
+            if (used_mask & mask) != 0 {
+                return None;
+            }
+            used_mask |= mask;
+            total_secs += secs;
+            i += 1;
+        } else if i + 1 < tokens.len() {
+            let num = parse_positive_number(tokens[i])?;
+            let unit = parse_unit_word(tokens[i + 1], false)?;
+            if (used_mask & unit.bit()) != 0 {
+                return None;
+            }
+            used_mask |= unit.bit();
+            total_secs += num * unit.multiplier();
+            i += 2;
+        } else {
+            return None;
+        }
+    }
+
+    let rounded = total_secs.round() as i64;
+    if (1..=MAX_TASK_DURATION_SECS).contains(&rounded) {
+        Some(rounded)
+    } else {
+        None
+    }
+}
+
+fn trim_trailing_separator(s: &str) -> &str {
+    let mut out = s.trim_end();
+    if let Some(last) = out.chars().last() {
+        if matches!(last, '-' | '—' | '–' | ':' | '|' | '/') {
+            let prefix = &out[..out.len() - last.len_utf8()];
+            if prefix.is_empty() || prefix.ends_with(char::is_whitespace) || matches!(last, ':' | '|' | '—' | '–') {
+                out = prefix.trim_end();
+            }
+        }
+    }
+    out
+}
+
+fn trim_leading_separator(s: &str) -> &str {
+    let mut out = s.trim_start();
+    if let Some(first) = out.chars().next() {
+        if matches!(first, '-' | '—' | '–' | ':' | '|' | '/') {
+            let suffix = &out[first.len_utf8()..];
+            if suffix.is_empty() || suffix.starts_with(char::is_whitespace) || matches!(first, ':' | '|' | '—' | '–') {
+                out = suffix.trim_start();
+            }
+        }
+    }
+    out
+}
+
+fn word_spans(s: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(st) = start.take() {
+                spans.push((st, idx));
+            }
+        } else if start.is_none() {
+            start = Some(idx);
+        }
+    }
+    if let Some(st) = start {
+        spans.push((st, s.len()));
+    }
+    spans
+}
+
+/// Extracts an optional custom task timer duration from user input while stripping it from
+/// the displayed title so the timer stays invisible on the UI.
+///
+/// Examples:
+/// - `"Write report 25m"` -> `("Write report", Some(1500))`
+/// - `"Deep work (1h 30m)"` -> `("Deep work", Some(5400))`
+/// - `"10s Test task"` -> `("Test task", Some(10))`
+/// - `"Review PR #42"` -> `("Review PR #42", None)`
+pub fn parse_task_input(raw: &str) -> (String, Option<i64>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), None);
+    }
+
+    // If the entire entry is a duration (e.g. "10s"), keep it as the title so it's never blank.
+    if let Some(secs) = parse_duration_phrase(trimmed) {
+        return (trimmed.to_string(), Some(secs));
+    }
+
+    // Check trailing bracketed duration: e.g. "Deep work (1h 30m)" or "Fix bug [15 min]"
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        if trimmed.ends_with(close) {
+            if let Some(open_idx) = trimmed.rfind(open) {
+                let candidate = &trimmed[open_idx..];
+                if let Some(secs) = parse_duration_phrase(candidate) {
+                    let prefix = trim_trailing_separator(&trimmed[..open_idx]);
+                    if !prefix.is_empty() {
+                        return (prefix.to_string(), Some(secs));
+                    }
+                }
+            }
+        }
+    }
+
+    let spans = word_spans(trimmed);
+    if spans.len() >= 2 {
+        let max_k = (spans.len() - 1).min(6);
+
+        // Trailing duration phrase (longest match first, e.g. "1h 30m" before "30m")
+        for k in (1..=max_k).rev() {
+            let split_idx = spans[spans.len() - k].0;
+            let candidate = &trimmed[split_idx..];
+            if let Some(secs) = parse_duration_phrase(candidate) {
+                let prefix = trim_trailing_separator(&trimmed[..split_idx]);
+                if !prefix.is_empty() {
+                    return (prefix.to_string(), Some(secs));
+                }
+            }
+        }
+
+        // Leading duration phrase (longest match first, e.g. "25m Write report")
+        for k in (1..=max_k).rev() {
+            let split_idx = spans[k - 1].1;
+            let candidate = &trimmed[..split_idx];
+            if let Some(secs) = parse_duration_phrase(candidate) {
+                let rest = trim_leading_separator(&trimmed[split_idx..]);
+                if !rest.is_empty() {
+                    return (rest.to_string(), Some(secs));
+                }
+            }
+        }
+    }
+
+    (trimmed.to_string(), None)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -170,6 +447,7 @@ pub enum SoundCue {
     Add,
     Move,
     Done,
+    TimerComplete,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,6 +610,7 @@ pub struct AppState {
 
     last_checked_day: String,
     last_tick: Instant,
+    active_timer: Option<ActiveTaskTimer>,
 }
 
 impl AppState {
@@ -354,7 +633,7 @@ impl AppState {
         let tasks = db.load_active_tasks().unwrap_or_default();
         let archived = db.load_archived_tasks(40).unwrap_or_default();
 
-        Self {
+        let mut state = Self {
             db,
             config,
             tasks,
@@ -381,7 +660,10 @@ impl AppState {
             pending_sound: None,
             last_checked_day: today_date_key(),
             last_tick: Instant::now(),
-        }
+            active_timer: None,
+        };
+        state.sync_active_timer();
+        state
     }
 
     pub fn reload_lists(&mut self) {
@@ -395,6 +677,80 @@ impl AppState {
         if self.done_scroll >= done_len && done_len > 0 {
             self.done_scroll = done_len.saturating_sub(1);
         }
+        self.sync_active_timer();
+    }
+
+    fn sync_active_timer(&mut self) {
+        let active = self.active_doing_task().and_then(|t| {
+            let dur = t.duration_secs.filter(|&d| d > 0)?;
+            Some((t.id, dur, t.started_at))
+        });
+
+        match active {
+            Some((task_id, duration_secs, started_at)) => {
+                let now_ts = now_epoch();
+                let started_epoch = started_at.unwrap_or(now_ts);
+                let unchanged = self.active_timer.is_some_and(|cur| {
+                    cur.task_id == task_id
+                        && cur.duration_secs == duration_secs
+                        && cur.started_epoch == started_epoch
+                });
+                if !unchanged {
+                    let elapsed_secs = now_ts.saturating_sub(started_epoch).max(0) as u64;
+                    let started_instant = Instant::now()
+                        .checked_sub(Duration::from_secs(elapsed_secs))
+                        .unwrap_or_else(Instant::now);
+                    self.active_timer = Some(ActiveTaskTimer {
+                        task_id,
+                        duration_secs,
+                        started_instant,
+                        started_epoch,
+                    });
+                }
+            }
+            None => {
+                self.active_timer = None;
+            }
+        }
+    }
+
+    fn check_task_timer(&mut self, now_inst: Instant, now_ts: i64) -> bool {
+        let Some(timer) = self.active_timer else {
+            return false;
+        };
+        let mono_done = now_inst.saturating_duration_since(timer.started_instant)
+            >= Duration::from_secs(timer.duration_secs as u64);
+        // Wall-clock fallback with +1s grace catches macOS sleep/wake without sub-second early firing.
+        let wall_done = now_ts.saturating_sub(timer.started_epoch) >= timer.duration_secs + 1;
+
+        if !mono_done && !wall_done {
+            return false;
+        }
+
+        self.complete_doing_from_timer(timer.task_id)
+    }
+
+    fn complete_doing_from_timer(&mut self, expected_doing_id: i64) -> bool {
+        let Some(doing_id) = self
+            .active_doing_task()
+            .map(|t| t.id)
+            .filter(|&id| id == expected_doing_id)
+        else {
+            self.sync_active_timer();
+            return false;
+        };
+
+        let next_todo = self.top_todo_task().map(|t| t.id);
+        if self.db.move_task(doing_id, TaskStatus::Done).is_ok() {
+            if let Some(nid) = next_todo {
+                let _ = self.db.move_task(nid, TaskStatus::Doing);
+            }
+            self.active_timer = None;
+            self.reload_lists();
+            self.pending_sound = Some(SoundCue::TimerComplete);
+            return true;
+        }
+        false
     }
 
     pub fn save_config(&self) {
@@ -437,6 +793,11 @@ impl AppState {
             if (self.caret_phase as u64) % 2 != prev {
                 dirty = true;
             }
+        }
+
+        // Hidden active-task timer completion -> auto-move Doing to Done & pull next To Do
+        if self.check_task_timer(now, now_epoch()) {
+            dirty = true;
         }
 
         // Midnight auto-archive rollover
@@ -558,12 +919,15 @@ impl AppState {
                 save = false;
             }
             Action::CommitCapture => {
-                let title = self.draft.trim().to_string();
-                if !title.is_empty() && self.db.add_task(&title).is_ok() {
-                    self.draft.clear();
-                    self.todo_scroll = 0;
-                    self.reload_lists();
-                    self.pending_sound = Some(SoundCue::Add);
+                let raw = self.draft.trim().to_string();
+                if !raw.is_empty() {
+                    let (title, duration_secs) = parse_task_input(&raw);
+                    if self.db.add_task_with_duration(&title, duration_secs).is_ok() {
+                        self.draft.clear();
+                        self.todo_scroll = 0;
+                        self.reload_lists();
+                        self.pending_sound = Some(SoundCue::Add);
+                    }
                 }
                 self.capturing = false;
                 if self.restore_click_through_after_capture {
@@ -730,6 +1094,145 @@ mod tests {
 
         st.apply_action(Action::CompleteDoingAndNext);
         assert_eq!(st.active_doing_task().map(|t| t.id), Some(t2.id));
+        assert_eq!(st.count_status(TaskStatus::Done), 1);
+    }
+
+    #[test]
+    fn parse_task_input_extracts_custom_durations_cleanly() {
+        assert_eq!(
+            parse_task_input("Write report 25m"),
+            ("Write report".to_string(), Some(1500))
+        );
+        assert_eq!(
+            parse_task_input("Quick check 45s"),
+            ("Quick check".to_string(), Some(45))
+        );
+        assert_eq!(
+            parse_task_input("Deep work 1h 30m"),
+            ("Deep work".to_string(), Some(5400))
+        );
+        assert_eq!(
+            parse_task_input("Deep work 1h30m"),
+            ("Deep work".to_string(), Some(5400))
+        );
+        assert_eq!(
+            parse_task_input("Fix auth (15 min)"),
+            ("Fix auth".to_string(), Some(900))
+        );
+        assert_eq!(
+            parse_task_input("Ship feature - 1.5h"),
+            ("Ship feature".to_string(), Some(5400))
+        );
+        assert_eq!(
+            parse_task_input("Refactor @20m"),
+            ("Refactor".to_string(), Some(1200))
+        );
+        assert_eq!(
+            parse_task_input("25m Write report"),
+            ("Write report".to_string(), Some(1500))
+        );
+        assert_eq!(parse_task_input("10s"), ("10s".to_string(), Some(10)));
+
+        // Normal titles without durations stay untouched
+        assert_eq!(
+            parse_task_input("Ship v0.2 DMG"),
+            ("Ship v0.2 DMG".to_string(), None)
+        );
+        assert_eq!(
+            parse_task_input("Review PR #42"),
+            ("Review PR #42".to_string(), None)
+        );
+        assert_eq!(
+            parse_task_input("Call at 9am"),
+            ("Call at 9am".to_string(), None)
+        );
+        assert_eq!(
+            parse_task_input("Fix bug 0m"),
+            ("Fix bug 0m".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn hidden_timer_auto_completes_pulls_next_and_allows_manual_move_back() {
+        let mut st = AppState::new_preview();
+
+        // Add two tasks with custom durations via quick capture
+        st.draft = "Second task 20s".to_string();
+        st.apply_action(Action::CommitCapture);
+        st.draft = "First task 10s".to_string();
+        st.apply_action(Action::CommitCapture);
+
+        // Titles have duration stripped so nothing shows on the UI
+        assert!(st.tasks.iter().any(|t| t.title == "First task" && t.duration_secs == Some(10)));
+        assert!(st.tasks.iter().any(|t| t.title == "Second task" && t.duration_secs == Some(20)));
+        // Timer does NOT start while tasks are still in To Do
+        assert!(st.active_timer.is_none());
+
+        let first_id = st.tasks.iter().find(|t| t.title == "First task").unwrap().id;
+        let second_id = st.tasks.iter().find(|t| t.title == "Second task").unwrap().id;
+
+        // Move first task to Doing -> hidden timer starts
+        st.apply_action(Action::AdvanceTask(first_id));
+        st.pending_sound = None;
+        let timer_before = st.active_timer.expect("timer should start in Doing");
+        assert_eq!(timer_before.task_id, first_id);
+        assert_eq!(timer_before.duration_secs, 10);
+
+        // Not expired yet at +5s
+        let mid = timer_before.started_instant + Duration::from_secs(5);
+        assert!(!st.check_task_timer(mid, timer_before.started_epoch + 5));
+        assert_eq!(st.active_doing_task().map(|t| t.id), Some(first_id));
+
+        // Adding a new To Do task does not disturb the running Doing timer
+        st.draft = "Third task 30m".to_string();
+        st.apply_action(Action::CommitCapture);
+        st.pending_sound = None;
+        assert_eq!(
+            st.active_timer.map(|t| t.started_instant),
+            Some(timer_before.started_instant)
+        );
+
+        // Expire at +10s -> First task moves to Done, top To Do (Third task) is pulled to Doing
+        let third_id = st.tasks.iter().find(|t| t.title == "Third task").unwrap().id;
+        let done_inst = timer_before.started_instant + Duration::from_secs(10);
+        assert!(st.check_task_timer(done_inst, timer_before.started_epoch + 10));
+        assert_eq!(st.pending_sound, Some(SoundCue::TimerComplete));
+        assert_eq!(
+            st.tasks.iter().find(|t| t.id == first_id).unwrap().status,
+            TaskStatus::Done
+        );
+        assert_eq!(st.active_doing_task().map(|t| t.id), Some(third_id));
+        assert_eq!(st.active_timer.map(|t| t.task_id), Some(third_id));
+        assert_eq!(st.active_timer.map(|t| t.duration_secs), Some(1800));
+
+        // User wasn't actually done -> manually moves First task back from Done to Doing
+        st.apply_action(Action::RegressTask(first_id));
+        assert_eq!(st.active_doing_task().map(|t| t.id), Some(first_id));
+        assert_eq!(
+            st.tasks.iter().find(|t| t.id == third_id).unwrap().status,
+            TaskStatus::Todo
+        );
+        // Fresh timer starts for First task with its original 10s duration
+        assert_eq!(st.active_timer.map(|t| t.task_id), Some(first_id));
+        assert_eq!(st.active_timer.map(|t| t.duration_secs), Some(10));
+        let _ = second_id;
+    }
+
+    #[test]
+    fn hidden_timer_clears_doing_when_todo_is_empty() {
+        let mut st = AppState::new_preview();
+        let t = st.db.add_task_with_duration("Solo task", Some(5)).unwrap();
+        st.reload_lists();
+
+        st.apply_action(Action::AdvanceTask(t.id));
+        st.pending_sound = None;
+        let timer = st.active_timer.expect("timer active");
+
+        let expired = timer.started_instant + Duration::from_secs(5);
+        assert!(st.check_task_timer(expired, timer.started_epoch + 5));
+        assert_eq!(st.pending_sound, Some(SoundCue::TimerComplete));
+        assert!(st.active_doing_task().is_none());
+        assert!(st.active_timer.is_none());
         assert_eq!(st.count_status(TaskStatus::Done), 1);
     }
 }
